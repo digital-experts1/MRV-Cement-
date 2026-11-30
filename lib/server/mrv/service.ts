@@ -15,7 +15,7 @@ import { createEmptyInput, type DataOrigin, type MrvInput, type RowSource, type 
 import { badRequest, forbidden, HttpError, isUuid, notFound } from "@/lib/server/authz/errors";
 import { PRIVATE_BUCKET } from "@/integrations/supabase/client";
 import type { MrvCaller } from "@/lib/server/supabase/auth";
-import { addDays, isValidTimezone, resolveRange, validateSpec, type RangeSpec, type ResolvedRange } from "@/lib/mrv/dateRanges";
+import { addDays, daysBetweenInclusive, isValidTimezone, resolveRange, validateSpec, type RangeSpec, type ResolvedRange } from "@/lib/mrv/dateRanges";
 import { MAPPING_VERSION, parseMapping, type ImportMapping } from "@/lib/mrv/importMapping";
 import { toConfigDrafts, toReadingDrafts, type StoredReading } from "@/lib/mrv/readings";
 import { EVIDENCE_MAX_BYTES, evidenceDocumentBody, evidenceStoragePath, validateEvidenceFile, validateEvidenceMeta } from "@/lib/mrv/evidenceFiles";
@@ -27,6 +27,7 @@ import { sha256Bytes } from "@/lib/mrv/sha";
 import { dbFail, fetchAll } from "./db";
 import { executorKey } from "./executor";
 import { isRole } from "@/lib/tenancy/permissions";
+import { parseOnboarding } from "@/lib/tenancy/onboarding";
 
 export interface FacilityView {
   id: string;
@@ -34,6 +35,7 @@ export interface FacilityView {
   name: string;
   timezone: string;
   reporting_boundary: string;
+  profile?: Record<string, string>;
   permissions: string[];
 }
 
@@ -106,7 +108,7 @@ export async function getMe(caller: MrvCaller) {
   if (pref.error) throw dbFail(pref.error);
   return {
     user: caller.user,
-    organizations: (data ?? []).map((t) => ({ tenantId: t.id as string, name: t.name as string, synthetic: Boolean(t.synthetic) })),
+    organizations: await Promise.all((data ?? []).map(async (t) => ({ tenantId: t.id as string, name: t.name as string, synthetic: Boolean(t.synthetic), canEdit: await can(caller, t.id, null, "members.manage") }))),
     preference: pref.data ? { tenantId: pref.data.tenant_id, facilityId: pref.data.facility_id, range: validateSpec(pref.data.range) } : null,
   };
 }
@@ -127,10 +129,19 @@ export async function createOrganization(caller: MrvCaller, body: Record<string,
   return { tenantId: data as string };
 }
 
+export async function onboardOrganization(caller: MrvCaller, body: Record<string, unknown>) {
+  let parsed: ReturnType<typeof parseOnboarding>;
+  try { parsed = parseOnboarding(body); }
+  catch (error) { throw badRequest(error instanceof Error ? error.message : "Invalid onboarding request"); }
+  const { data, error } = await caller.db.rpc("mrv_onboard_organization", { p_request: parsed.requestId, p_details: parsed.details });
+  if (error) throw dbFail(error);
+  return { tenantId: data as string };
+}
+
 export async function listFacilities(caller: MrvCaller, t: string) {
   ids(t);
   const [fac, perms] = await Promise.all([
-    caller.db.from("facility").select("id, code, name, timezone, reporting_boundary").eq("tenant_id", t).order("code").order("id"),
+    caller.db.from("facility").select("id, code, name, timezone, reporting_boundary, profile").eq("tenant_id", t).order("code").order("id"),
     caller.db.rpc("mrv_my_permissions", { p_tenant: t }),
   ]);
   if (fac.error) throw dbFail(fac.error);
@@ -138,7 +149,7 @@ export async function listFacilities(caller: MrvCaller, t: string) {
   const rows = (perms.data ?? []) as { facility_id: string | null; permission: string }[];
   if (!rows.length) throw notFound();
   const facilities: FacilityView[] = (fac.data ?? []).map((f) => ({
-    id: f.id, code: f.code, name: f.name, timezone: f.timezone, reporting_boundary: f.reporting_boundary,
+    id: f.id, code: f.code, name: f.name, timezone: f.timezone, reporting_boundary: f.reporting_boundary, profile: f.profile,
     permissions: rows.filter((r) => r.facility_id === f.id).map((r) => r.permission).sort(),
   }));
   return { facilities, tenantPermissions: rows.filter((r) => r.facility_id === null).map((r) => r.permission).sort() };
@@ -368,7 +379,7 @@ function mappingArg(value: unknown): ImportMapping | null {
   return m;
 }
 
-export async function importFile(caller: MrvCaller, t: string, f: string, file: { filename: string; bytes: Uint8Array; mapping: unknown; format?: unknown }) {
+export async function importFile(caller: MrvCaller, t: string, f: string, file: { filename: string; bytes: Uint8Array; mapping: unknown; format?: unknown; preview?: boolean }) {
   const ctx = await requireFacility(caller, t, f, "upload.create");
   if (file.format != null && file.format !== "daily-totals") throw badRequest("Unknown import format");
   const daily = file.format === "daily-totals";
@@ -385,6 +396,48 @@ export async function importFile(caller: MrvCaller, t: string, f: string, file: 
   }
   const candidate = converted ? converted.store : isJson ? parseDataPackage(new TextDecoder().decode(file.bytes), name) : parseWorkbook(buf, name);
   if (converted && ctx.synthetic) { candidate.meta.synthetic = true; candidate.inputs.meta.synthetic = true; }
+  if (file.preview) {
+    const drafts = candidate._valid ? toReadingDrafts(candidate.inputs, mapping, `${isJson ? "data-package" : "workbook"}:${name}`) : { readings: [], errors: [] };
+    const errors = [...(candidate._valid ? [] : candidate._errors), ...drafts.errors];
+    if (!drafts.readings.length && !errors.length) errors.push("The file contains no readings.");
+    if (candidate.meta.synthetic && !ctx.synthetic) errors.push("Synthetic demo data cannot be imported into a production organization.");
+    const dates = drafts.readings.flatMap(r => [r.interval_start, r.interval_end]).sort();
+    const start = dates[0] ?? null;
+    const end = dates.at(-1) ?? null;
+    const existing = start && end ? await loadReadings(caller, t, f, resolveRange({ preset: "custom", start, end }, { timezone: ctx.timezone })) : [];
+    const byKey = new Map(existing.map(r => [r.record_key, r]));
+    const bySeries = new Map<string, ReadingRow[]>();
+    for (const row of existing) {
+      const series = bySeries.get(row.series_key) ?? [];
+      series.push(row);
+      bySeries.set(row.series_key, series);
+    }
+    const changes: { section: string; start: string; end: string; kind: string; fields: { field: string; before: unknown; after: unknown }[] }[] = [];
+    let unchanged = 0, revisions = 0, overlaps = 0;
+    for (const r of drafts.readings) {
+      const old = byKey.get(r.record_key);
+      if (old) {
+        if (old.content_hash === r.content_hash) unchanged++;
+        else {
+          revisions++;
+          if (changes.length < 20) changes.push({ section: r.section, start: r.interval_start, end: r.interval_end, kind: "Revision", fields: [...new Set([...Object.keys(old.payload), ...Object.keys(r.payload)])]
+            .filter(key => key !== "_source" && JSON.stringify(old.payload[key]) !== JSON.stringify(r.payload[key]))
+            .slice(0, 5).map(field => ({ field, before: old.payload[field] ?? null, after: r.payload[field] ?? null })) });
+        }
+      } else if ((bySeries.get(r.series_key) ?? []).some(e => e.interval_start <= r.interval_end && e.interval_end >= r.interval_start)) {
+        overlaps++;
+        if (changes.length < 20) changes.push({ section: r.section, start: r.interval_start, end: r.interval_end, kind: "Overlapping interval", fields: [] });
+      }
+    }
+    const dailySeries = new Set(drafts.readings.map(r => r.series_key));
+    const missingDailyReadings = converted && start && end
+      ? Math.max(0, daysBetweenInclusive(start, end) * dailySeries.size - drafts.readings.length)
+      : null;
+    return { errors, start, end, changes, missingDailyReadings, count: drafts.readings.length, unchanged, revisions, overlaps,
+      configKinds: toConfigDrafts(candidate.inputs).filter(d => !converted || converted.configKinds.includes(d.kind)).map(d => d.kind),
+      sections: Object.fromEntries(["production", "rawMaterial", "kilnFuel", "electricity", "inventory"].map(section => [section, drafts.readings.filter(r => r.section === section).length])),
+      missingEvidence: drafts.readings.filter(r => !String(r.payload["Evidence ID"] ?? "").trim()).length };
+  }
   const mime = /\.csv$/i.test(name) ? "text/csv" : isJson ? "application/json" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   return recordImport(caller, ctx, t, f, { origin: isJson ? "data-package" : "workbook", candidate, filename: name, bytes: file.bytes, mime, mapping, ...(converted ? { configKinds: converted.configKinds } : {}) });
 }
@@ -500,10 +553,10 @@ export async function listReportImpacts(caller: MrvCaller, t: string, f: string)
 }
 
 // ───────────────────────── Calculations ─────────────────────────
-type ReadingRow = StoredReading & { synthetic: boolean };
+type ReadingRow = StoredReading & { synthetic: boolean; content_hash: string };
 
 const READING_COLUMNS =
-  "id, section, series_key, record_key, observed_on, interval_start, interval_end, granularity, measurement_type, mapping_version, quality_state, payload, synthetic, revision";
+  "id, section, series_key, record_key, observed_on, interval_start, interval_end, granularity, measurement_type, mapping_version, quality_state, payload, synthetic, revision, content_hash";
 
 /** Every CURRENT reading overlapping the range (incl. withdrawn/legacy): selection reports exclusions; the DB pins the set. */
 async function loadReadings(caller: MrvCaller, t: string, f: string, range: ResolvedRange): Promise<ReadingRow[]> {
@@ -1065,4 +1118,36 @@ export async function acceptInvitation(caller: MrvCaller, token: string): Promis
   const { data, error } = await caller.db.rpc("mrv_accept_invitation", { p_token: token });
   if (error) throw dbFail(error);
   return { tenantId: data as string };
+}
+
+export async function getOrganization(caller: MrvCaller, t: string) {
+  await requireManage(caller, t);
+  const { data, error } = await caller.db.from("tenant").select("name, synthetic, profile, profile_version").eq("id", t).single();
+  if (error) throw dbFail(error);
+  return data;
+}
+
+export async function updateOrganization(caller: MrvCaller, t: string, body: Record<string, unknown>) {
+  await requireManage(caller, t);
+  if (Object.keys(body).some(k => !["details", "version"].includes(k)) || !Number.isInteger(body.version) || !body.details || typeof body.details !== "object" || Array.isArray(body.details)) throw badRequest("Invalid organization update");
+  const { error } = await caller.db.rpc("mrv_update_organization", { p_tenant: t, p_details: body.details, p_version: body.version });
+  if (error) throw dbFail(error);
+  return { saved: true };
+}
+
+export async function getFactoryProfile(caller: MrvCaller, t: string, f: string) {
+  await requireFacility(caller, t, f, "facility.read");
+  await requireManage(caller, t);
+  const { data, error } = await caller.db.from("facility").select("name,code,timezone,reporting_boundary,profile,profile_version").eq("tenant_id",t).eq("id",f).single();
+  if (error) throw dbFail(error);
+  return data;
+}
+
+export async function updateFactoryProfile(caller: MrvCaller, t: string, f: string, body: Record<string, unknown>) {
+  await requireFacility(caller, t, f, "facility.read");
+  await requireManage(caller, t);
+  if (Object.keys(body).some(k => !["details","version"].includes(k)) || !Number.isInteger(body.version) || Number(body.version)<1 || !body.details || typeof body.details !== "object" || Array.isArray(body.details)) throw badRequest("Invalid factory update");
+  const { error } = await caller.db.rpc("mrv_update_factory", { p_tenant: t, p_facility: f, p_details: body.details, p_version: body.version });
+  if (error) throw dbFail(error);
+  return { saved: true };
 }

@@ -17,6 +17,7 @@ export interface ScopeUser {
   isPlatformAdmin: boolean;
 }
 export interface ScopeMembership {
+  canEdit?: boolean;
   tenantId: string;
   name: string;
   synthetic: boolean;
@@ -27,6 +28,7 @@ export interface ScopeFacility {
   name: string;
   timezone: string;
   reporting_boundary: string;
+  profile?: Record<string, string>;
   permissions: string[];
 }
 
